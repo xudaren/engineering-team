@@ -8,12 +8,16 @@
 - 怎么做 下的 H3 子节依次为 流程、约束、规则。
 
 除了结构检查，还会检查：
-- description 是否写了触发短语与排除边界；
-- 流程是否每一步都有可观察的验收条件；
+- 文档标题是否与 name 一致；
+- description 是否写了触发短语与排除边界，是否含至少 2 个引号触发短语，
+  以及是否超过 1024 字符；
+- 流程是否每一步都有可观察的验收条件与可执行信号；
 - 四环节（Guides/Action/Sensors/Steering）是否齐全；
 - 五段是否各司其职：为什么写清受益者/场景/问题/价值，流程有停止条件，
-  约束只写硬约束，跨章节是否有重复表述；
+  约束只写硬约束，跨章节（含表格单元格）是否有重复表述；
 - 正文是否超过 500 行 / 约 5000 token 的拐点。
+
+注意：本脚本是结构烟雾测试，不替代对语义质量的人工判断。
 
 用法:
     python validate_skill.py <技能目录> [更多技能目录...]
@@ -35,6 +39,7 @@ from typing import Dict, List, Optional, Tuple
 REQUIRED_H2 = ("是什么", "为什么", "怎么做")
 REQUIRED_H3 = ("流程", "约束", "规则")
 KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+QUOTED_RE = re.compile(r"[“\"]([^”\"]{2,})[”\"]")
 VAGUE_WORDS = (
     "做好",
     "合理",
@@ -63,8 +68,19 @@ SENSOR_SIGNAL_MARKERS = (
     "全部",
     "≥",
     ">=",
+    "≤",
+    "<=",
     "==",
+    "不超过",
+    "至少",
+    "至多",
+    "无冲突",
     "字段",
+)
+SENSOR_SIGNAL_PATTERNS = (
+    re.compile(r"\d+\s*[-~～至到]\s*\d+"),
+    re.compile(r"\d+\s*(?:个|条|项|字|行|份|次|步|字段|文件|目录)"),
+    re.compile(r"[<>≤≥]=?\s*\d+"),
 )
 CORRECTION_MARKERS = (
     "修正",
@@ -88,14 +104,14 @@ BENEFICIARY_MARKERS = (
 )
 SCENARIO_MARKERS = (
     "场景",
-    "当",
-    "时",
     "触发",
     "新增",
     "修改",
+    "评审",
     "交接",
     "进入",
     "开始前",
+    "使用时",
 )
 PROBLEM_MARKERS = (
     "问题",
@@ -175,7 +191,6 @@ class Table:
 class FlowResult:
     steps: int = 0
     table_found: bool = False
-    has_signal: bool = False
 
 
 def parse_frontmatter(lines: List[str]) -> Tuple[Dict[str, str], int]:
@@ -331,30 +346,44 @@ def cell(row: List[str], index: Optional[int]) -> str:
     return row[index].strip()
 
 
+def has_observable_signal(text: str) -> bool:
+    return any(marker in text for marker in SENSOR_SIGNAL_MARKERS) or any(
+        pattern.search(text) for pattern in SENSOR_SIGNAL_PATTERNS
+    )
+
+
 def check_flow(
     lines: List[str], first_line_no: int, report: Report
 ) -> FlowResult:
     result = FlowResult()
     tables = parse_tables(lines, first_line_no)
     table: Optional[Table] = None
+    criteria_keyword = "验收条件"
     for candidate in tables:
         if any("验收条件" in name for name in candidate.header):
             table = candidate
+            criteria_keyword = "验收条件"
+            break
+        if any("验收标准" in name for name in candidate.header):
+            table = candidate
+            criteria_keyword = "验收标准"
             break
 
     if table is None:
-        report.error("### 流程 未找到包含“验收条件”列的表")
+        report.error(
+            "### 流程 未找到包含“验收条件”（或“验收标准”）列的表"
+        )
         return result
 
     result.table_found = True
     step_index = column_index(table.header, "步骤")
     action_index = column_index(table.header, "做什么")
-    criteria_index = column_index(table.header, "验收条件")
+    criteria_index = column_index(table.header, criteria_keyword)
 
     for label, index in (
         ("步骤", step_index),
         ("做什么", action_index),
-        ("验收条件", criteria_index),
+        (criteria_keyword, criteria_index),
     ):
         if index is None:
             report.error(f"### 流程 表头缺少“{label}”列")
@@ -377,36 +406,36 @@ def check_flow(
         if not action:
             report.error(f"流程表第 {line_no} 行“做什么”为空")
         if not criteria:
-            report.error(f"流程表第 {line_no} 行“验收条件”为空")
+            report.error(
+                f"流程表第 {line_no} 行“{criteria_keyword}”为空"
+            )
             continue
         if criteria in ("-", "—", "无", "略"):
             report.error(
-                f"流程表第 {line_no} 行“验收条件”是占位值：{criteria}"
+                f"流程表第 {line_no} 行“{criteria_keyword}”是占位值：{criteria}"
             )
         if len(criteria) < 8:
             report.warn(
-                f"流程表第 {line_no} 行“验收条件”过短，可能无法观察：{criteria}"
+                f"流程表第 {line_no} 行“{criteria_keyword}”过短，可能无法观察：{criteria}"
             )
         vague = [word for word in VAGUE_WORDS if word in criteria]
         if vague:
             report.warn(
-                f"流程表第 {line_no} 行“验收条件”含不可判定词 "
+                f"流程表第 {line_no} 行“{criteria_keyword}”含不可判定词 "
                 + "、".join(vague)
                 + "，请改为可观察标准"
             )
-        if any(marker in criteria for marker in SENSOR_SIGNAL_MARKERS):
-            result.has_signal = True
+        if not has_observable_signal(criteria):
+            report.warn(
+                f"流程表第 {line_no} 行“{criteria_keyword}”未出现可执行信号"
+                "（退出码/存在/非空/计数/包含/≥/≤ 等），请补充可机器判断的标准"
+            )
 
     result.steps = len(table.rows)
     if result.steps < 3:
         report.error(f"### 流程 仅 {result.steps} 步，至少 3 步")
     elif result.steps < 4:
         report.warn(f"### 流程 仅 {result.steps} 步，建议 4 步以上")
-    if not result.has_signal:
-        report.warn(
-            "流程验收条件未出现可执行信号（退出码/存在/非空/计数/包含等），"
-            "请补充可机器判断的标准"
-        )
     return result
 
 
@@ -439,12 +468,27 @@ def check_resources(
                 report.warn(f"资源文件未被正文引用：{rel}")
 
 
-def normalize_line(line: str) -> str:
+def normalize_fragment(text: str) -> str:
+    text = re.sub(r"^\s*(?:[-*+]|\d+[.、])\s+", "", text.strip())
+    return re.sub(r"[`*_#\s]", "", text)
+
+
+def line_fragments(line: str) -> List[str]:
+    """把一行拆成可比较的片段；表格行按单元格拆，跳过表头分隔行。"""
     stripped = line.strip()
-    if not stripped or stripped.startswith("|") or stripped.startswith("#"):
-        return ""
-    stripped = re.sub(r"^\s*(?:[-*+]|\d+[.、])\s+", "", stripped)
-    return re.sub(r"[`*_#\s]", "", stripped)
+    if not stripped or stripped.startswith("#"):
+        return []
+    if stripped.startswith("|"):
+        if is_separator(stripped):
+            return []
+        fragments = []
+        for cell_text in split_row(stripped):
+            norm = normalize_fragment(cell_text)
+            if len(norm) >= 12:
+                fragments.append(norm)
+        return fragments
+    norm = normalize_fragment(stripped)
+    return [norm] if len(norm) >= 8 else []
 
 
 def check_duplicate_lines(
@@ -453,8 +497,7 @@ def check_duplicate_lines(
     normalized: Dict[str, set] = {}
     for label, lines in section_contents.items():
         for line in lines:
-            norm = normalize_line(line)
-            if len(norm) >= 8:
+            for norm in line_fragments(line):
                 normalized.setdefault(norm, set()).add(label)
     for norm, labels in normalized.items():
         if len(labels) > 1:
@@ -468,7 +511,7 @@ def check_duplicate_lines(
 
 def check_what_section(lines: List[str], report: Report) -> None:
     text = "\n".join(lines)
-    if not any(marker in text for marker in ("要素", "连接", "关系")):
+    if not any(marker in text for marker in ("要素", "连接关系", "角色")):
         report.note("## 是什么 建议以要素与连接关系为主（见参考文档“五段分工”）")
 
 
@@ -506,6 +549,11 @@ def check_constraints_soft(lines: List[str], report: Report) -> None:
 def validate(skill_dir: Path, strict: bool) -> int:
     report = Report()
 
+    try:
+        skill_dir = Path(skill_dir).resolve()
+    except OSError:
+        skill_dir = Path(skill_dir)
+
     if not skill_dir.is_dir():
         print(f"[ERROR] 技能目录不存在：{skill_dir}")
         return 2
@@ -536,7 +584,7 @@ def validate(skill_dir: Path, strict: bool) -> int:
     elif not KEBAB_RE.fullmatch(name):
         report.error(f"name 不是小写 kebab-case：{name}")
     elif skill_dir.name != name:
-        report.error(f"目录名 {skill_dir.name} 与 name {name} 不一致")
+        report.error(f"目录名“{skill_dir.name}”与 name“{name}”不一致")
 
     if not description:
         report.warn(
@@ -556,6 +604,17 @@ def validate(skill_dir: Path, strict: bool) -> int:
             )
         if not any(marker in description for marker in EXCLUSION_MARKERS):
             report.warn("description 未写明“不用于/不适用”等排除范围")
+        quoted = QUOTED_RE.findall(description)
+        if len(quoted) < 2:
+            report.warn(
+                "description 具体触发短语不足 2 个；"
+                "建议用引号列出“当用户说……”的短语"
+            )
+        if len(description) > 1024:
+            report.warn(
+                f"description 长度 {len(description)} 超过 1024 字符，"
+                "可能被运行时截断"
+            )
 
     markers = [marker for marker in PLACEHOLDER_MARKERS if marker in text]
     if markers:
@@ -571,6 +630,10 @@ def validate(skill_dir: Path, strict: bool) -> int:
         )
 
     title_heading = h1s[0] if h1s else None
+    if title_heading is not None and name and title_heading.title != name:
+        report.error(
+            f"文档标题“{title_heading.title}”与 name“{name}”不一致"
+        )
     h2s = [
         heading
         for heading in headings
@@ -656,7 +719,7 @@ def validate(skill_dir: Path, strict: bool) -> int:
             if keyword not in joined:
                 report.warn(f"## 是什么 未说明“{keyword}”")
         check_what_section(content, report)
-        guides_ok = "输入" in joined
+        guides_ok = "输入" in joined and "输出" in joined
 
     why = find_h2("为什么")
     if why is not None:
