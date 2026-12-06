@@ -1,0 +1,6 @@
+[submodule "meta-skills/create-skill"]
+	path = meta-skills/create-skill
+	url = https://github.com/xudaren/create-skill.git
+[submodule "meta-skills/spatio-temporal-analysis"]
+	path = meta-skills/spatio-temporal-analysis
+	url = https://github.com/xudaren/spatio-temporal-analysis.git
